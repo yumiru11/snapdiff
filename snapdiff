@@ -1,0 +1,272 @@
+#!/usr/bin/env bash
+# snapdiff - interactively compare one path across btrfs/snapper snapshots.
+# Usage: snapdiff [-p|--plain] /path/to/file-or-directory
+set -uo pipefail
+
+H_CYAN=$'\033[1;36m'
+H_YELLOW=$'\033[1;33m'
+H_RED=$'\033[1;31m'
+NC=$'\033[0m'
+
+usage() {
+  printf '用法: snapdiff [-p|--plain] /path/to/file-or-directory\n' >&2
+  printf '  默认: fzf 内选择两个版本，然后用 delta 并列查看（语法高亮 + 行号 + 滚轮）\n' >&2
+  printf '  -p:   选择版本后输出普通 unified diff\n' >&2
+  exit 2
+}
+
+die() {
+  printf '%s错误:%s %s\n' "$H_RED" "$NC" "$*" >&2
+  exit 1
+}
+
+preview_version() {
+  local path=${1:-}
+  printf '%s路径:%s %s\n\n' "$H_CYAN" "$NC" "$path"
+  if [[ -f $path ]]; then
+    file --brief -- "$path" 2>/dev/null || true
+    printf '\n'
+    nl -ba -- "$path" 2>/dev/null | sed -n '1,240p'
+  elif [[ -d $path ]]; then
+    printf '目录内容（最多两层）:\n\n'
+    find "$path" -mindepth 1 -maxdepth 2 -printf '%y  %P\n' 2>/dev/null | sort | sed -n '1,240p'
+  else
+    printf '%s此版本中不存在该路径%s\n' "$H_YELLOW" "$NC"
+  fi
+}
+
+preview_diff() {
+  local left=$1 right=$2 rel=$3
+  local a="$left/$rel" b="$right/$rel"
+  [[ -f $a ]] || a=/dev/null
+  [[ -f $b ]] || b=/dev/null
+  git --no-pager diff --no-index --color=always -- "$a" "$b" 2>/dev/null || true
+}
+
+case ${1:-} in
+  --preview-version) preview_version "${2:-}"; exit 0 ;;
+  --preview-diff) preview_diff "${2:-}" "${3:-}" "${4:-}"; exit 0 ;;
+esac
+
+SCRIPT_PATH=$(realpath -- "$0")
+PLAIN=0
+case ${1:-} in
+  -p|--plain) PLAIN=1; shift ;;
+  -h|--help) usage ;;
+esac
+[[ $# -eq 1 ]] || usage
+
+for cmd in fzf delta git findmnt realpath; do
+  command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
+done
+[[ -t 0 && -t 1 ]] || die "快照选择需要交互终端"
+
+ABS=$(realpath -m -- "$1")
+[[ $ABS != */.snapshots/* ]] || die "目标本身位于快照目录内: $ABS"
+
+probe=$ABS
+while [[ ! -e $probe && $probe != / ]]; do probe=$(dirname -- "$probe"); done
+MOUNT=$(findmnt -T "$probe" -o TARGET -n | head -1)
+[[ -n $MOUNT ]] || die "找不到目标所在挂载点: $ABS"
+[[ $MOUNT == / ]] || MOUNT=${MOUNT%/}
+SNAPDIR="${MOUNT%/}/.snapshots"
+[[ -d $SNAPDIR ]] || die "该子卷没有快照目录: $SNAPDIR"
+
+if [[ $MOUNT == / ]]; then
+  REL=${ABS#/}
+elif [[ $ABS == "$MOUNT" ]]; then
+  REL=.
+else
+  REL=${ABS#"$MOUNT"/}
+fi
+
+TMP_DIR=$(mktemp -d)
+cleanup() { rm -rf -- "$TMP_DIR"; }
+abort() { cleanup; exit 130; }
+trap cleanup EXIT
+trap abort INT TERM
+
+declare -a VERSIONS=()
+status_for() { [[ -e $1 ]] && printf '存在' || printf '不存在'; }
+VERSIONS+=("C"$'\t'"当前状态"$'\t'"现在"$'\t'"$(status_for "$ABS")"$'\t'"$ABS")
+mapfile -t SNAP_NUMS < <(
+  for d in "$SNAPDIR"/*; do
+    [[ -d $d/snapshot && ${d##*/} =~ ^[0-9]+$ ]] && printf '%s\n' "${d##*/}"
+  done | sort -nr
+)
+# snapper 的 info.xml 日期存的是 UTC，转成本地时间显示（+8）
+date_of() {
+  local d
+  d=$(sed -n 's:.*<date>\(.*\)</date>.*:\1:p' "$SNAPDIR/$1/info.xml" 2>/dev/null | head -1)
+  if [[ -n $d ]]; then
+    date -d "$d UTC" '+%F %T' 2>/dev/null || printf '%s' "$d"
+  else
+    stat -c %y "$SNAPDIR/$1" 2>/dev/null | cut -d. -f1
+  fi
+}
+
+for num in "${SNAP_NUMS[@]}"; do
+  path="$SNAPDIR/$num/snapshot/$REL"
+  date=$(date_of "$num")
+  VERSIONS+=("$num"$'\t'"快照 $num"$'\t'"${date:-未知时间}"$'\t'"$(status_for "$path")"$'\t'"$path")
+done
+[[ ${#VERSIONS[@]} -gt 1 ]] || die "没有可用快照"
+
+select_version() {
+  local title=$1 exclude=${2:-} preview selected line key
+  printf -v preview '%q --preview-version {5}' "$SCRIPT_PATH"
+  selected=$(
+    for line in "${VERSIONS[@]}"; do
+      key=${line%%$'\t'*}
+      [[ $key == "$exclude" ]] || printf '%s\n' "$line"
+    done | fzf --height=95% --layout=reverse --border --no-sort --tiebreak=index \
+      --exact --delimiter=$'\t' --with-nth=1,2,3,4 --prompt="$title > " \
+      --header='↑↓/滚轮选择 · Enter 确认 · Esc 取消（可输入编号过滤，如 764 / C）' \
+      --preview="$preview" --preview-window='right:55%:wrap'
+  ) || return 1
+  [[ -n $selected ]] || return 1
+  printf '%s' "$selected"
+}
+
+while true; do
+  LEFT_LINE=$(select_version '第一边（旧/删除侧）') || exit 0
+  IFS=$'\t' read -r LEFT_KEY LEFT_LABEL _ _ LEFT_PATH <<< "$LEFT_LINE"
+  RIGHT_LINE=$(select_version '第二边（新/新增侧）' "$LEFT_KEY") || exit 0
+  IFS=$'\t' read -r RIGHT_KEY RIGHT_LABEL _ _ RIGHT_PATH <<< "$RIGHT_LINE"
+  if [[ ! -e $LEFT_PATH && ! -e $RIGHT_PATH ]]; then
+    printf '%s这两个版本中都不存在目标，请重新选择。%s\n' "$H_YELLOW" "$NC"
+    continue
+  fi
+  break
+done
+
+normalize_missing_side() {
+  local missing=$1 other=$2 tag=$3
+  if [[ -e $missing ]]; then
+    printf '%s' "$missing"
+  elif [[ -d $other ]]; then
+    mkdir -p "$TMP_DIR/$tag-dir"
+    printf '%s' "$TMP_DIR/$tag-dir"
+  else
+    : > "$TMP_DIR/$tag-file"
+    printf '%s' "$TMP_DIR/$tag-file"
+  fi
+}
+
+LEFT_REAL=$(normalize_missing_side "$LEFT_PATH" "$RIGHT_PATH" left)
+RIGHT_REAL=$(normalize_missing_side "$RIGHT_PATH" "$LEFT_PATH" right)
+if [[ -d $LEFT_REAL || -d $RIGHT_REAL ]]; then
+  [[ -d $LEFT_REAL && -d $RIGHT_REAL ]] || die "两侧类型不同（文件/目录）"
+  TARGET_KIND=dir
+else
+  TARGET_KIND=file
+fi
+
+collect_changed_files() {
+  local line status path rel
+  git -c core.quotePath=false diff --no-index --no-renames --name-status -- "$LEFT_REAL" "$RIGHT_REAL" 2>/dev/null || true
+}
+
+select_changed_file() {
+  local preview selected line status path rel
+  local -a entries=()
+  while IFS= read -r line; do
+    [[ $line == *$'\t'* ]] || continue
+    status=${line%%$'\t'*}
+    path=${line#*$'\t'}
+    if [[ $path == "$LEFT_REAL"/* ]]; then
+      rel=${path#"$LEFT_REAL"/}
+    elif [[ $path == "$RIGHT_REAL"/* ]]; then
+      rel=${path#"$RIGHT_REAL"/}
+    else
+      continue
+    fi
+    entries+=("$status"$'\t'"$rel")
+  done < <(collect_changed_files)
+  [[ ${#entries[@]} -gt 0 ]] || return 2
+  printf -v preview '%q --preview-diff %q %q {2}' "$SCRIPT_PATH" "$LEFT_REAL" "$RIGHT_REAL"
+  selected=$(printf '%s\n' "${entries[@]}" | fzf --height=95% --layout=reverse --border \
+    --no-sort --tiebreak=index --delimiter=$'\t' --with-nth=1,2 \
+    --prompt='差异文件 > ' --header='M=修改 A=新增 D=删除 · Enter 查看 · Esc 取消' \
+    --preview="$preview" --preview-window='right:60%:wrap') || return 1
+  printf '%s' "${selected#*$'\t'}"
+}
+
+# ---- 上下文选择（查看前，fzf 一行选择）----
+pick_context() {
+  local pick
+  pick=$(printf 'compact\t精简上下文 (±3行)\nfull\t完整上下文\n' \
+    | fzf --height=8 --layout=reverse --border --no-sort \
+      --delimiter=$'\t' --with-nth=2 --prompt='上下文 > ' \
+      --header='Enter 确认 (默认精简) · Esc 精简') || true
+  [[ -n $pick ]] && printf '%s' "${pick%%$'\t'*}"
+}
+
+# ---- 查看单个文件的差异 ----
+# 标签尾部保留原始文件名，delta 据此识别语言做语法高亮
+# 分页由本脚本的 less 接管（--paging=never）：
+#   完整上下文 → 启动搜索"第一处改动行内容"，直接定位到第一处 diff
+#   精简上下文 → 启动搜索 hunk 方框角 ┐，定位到第一处改动块，n/N 可在改动块间跳转
+view_pair() { # $1=左文件 $2=右文件 $3=左存在 $4=右存在 $5=显示路径
+  local lf=$1 rf=$2 lp=$3 rp=$4 dp=$5
+  local ll=$LEFT_LABEL rl=$RIGHT_LABEL diff_tmp first esc
+  local -a jump=()
+  [[ $lp -eq 1 ]] || ll+='（不存在）'
+  [[ $rp -eq 1 ]] || rl+='（不存在）'
+  if [[ $lp -eq 1 && $rp -eq 1 ]] && cmp -s -- "$lf" "$rf" 2>/dev/null; then
+    printf '无差异: %s\n' "$dp"
+    return 0
+  fi
+  if [[ $PLAIN -eq 1 ]]; then
+    diff -u --color=auto --label="$ll" --label="$rl" -- "$lf" "$rf" || true
+    return 0
+  fi
+  CTX=3
+  [[ $(pick_context) == full ]] && CTX=999
+  diff_tmp="$TMP_DIR/snapdiff.diff"
+  diff -u -U"$CTX" --label="$ll | $(basename -- "$dp")" --label="$rl | $(basename -- "$dp")" -- "$lf" "$rf" > "$diff_tmp" || true
+  if [[ $CTX -eq 999 ]]; then
+    # 完整上下文：提取第一处改动行内容作为 less 启动搜索（转义正则特殊字符）
+    # 超宽行会被 delta 折行（插入 ↵+换行），模式必须截断到首段长度内
+    first=$(awk '/^-[^-]|^\+[^+]/ { l=$0; sub(/^[-+]/, "", l); sub(/^[[:space:]]+/, "", l); if (l != "") { print l; exit } }' "$diff_tmp")
+    if [[ -n $first ]]; then
+      esc=$(printf '%s' "$first" | perl -pe 's/([^A-Za-z0-9_ ])/\\$1/g')
+      esc=${esc:0:30}
+      [[ $esc == *\\ ]] && esc=${esc:0:29}
+      jump=("+/$esc")
+    else
+      jump=('+/┐')
+    fi
+  else
+    jump=('+/┐')
+  fi
+  delta --no-gitconfig --side-by-side --line-numbers --paging=never < "$diff_tmp" \
+    | less -R --emouse=vmove,hscroll --wheel-lines=3 --shift=10 "${jump[@]}"
+  return ${PIPESTATUS[1]}
+}
+
+if [[ $TARGET_KIND == dir ]]; then
+  # 目录模式：q 退出查看器后回到文件选择界面，Esc 结束
+  while :; do
+    CHANGED_REL=$(select_changed_file)
+    code=$?
+    if [[ $code -ne 0 ]]; then
+      [[ $code -eq 2 ]] && printf '目录内容无差异\n'
+      exit 0
+    fi
+    LEFT_PRESENT=0; RIGHT_PRESENT=0
+    [[ -f $LEFT_REAL/$CHANGED_REL ]] && LEFT_PRESENT=1
+    [[ -f $RIGHT_REAL/$CHANGED_REL ]] && RIGHT_PRESENT=1
+    LEFT_FILE=$(normalize_missing_side "$LEFT_REAL/$CHANGED_REL" "$RIGHT_REAL/$CHANGED_REL" selected-left)
+    RIGHT_FILE=$(normalize_missing_side "$RIGHT_REAL/$CHANGED_REL" "$LEFT_REAL/$CHANGED_REL" selected-right)
+    view_pair "$LEFT_FILE" "$RIGHT_FILE" "$LEFT_PRESENT" "$RIGHT_PRESENT" "${ABS%/}/$CHANGED_REL"
+    [[ $PLAIN -eq 1 ]] && exit 0
+  done
+else
+  LEFT_PRESENT=0; RIGHT_PRESENT=0
+  [[ -f $LEFT_PATH ]] && LEFT_PRESENT=1
+  [[ -f $RIGHT_PATH ]] && RIGHT_PRESENT=1
+  view_pair "$LEFT_REAL" "$RIGHT_REAL" "$LEFT_PRESENT" "$RIGHT_PRESENT" "$ABS"
+  exit $?
+fi
+exit 0
