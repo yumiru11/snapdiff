@@ -56,7 +56,7 @@ case ${1:-} in
 esac
 [[ $# -eq 1 ]] || usage
 
-for cmd in fzf delta git findmnt realpath; do
+for cmd in fzf delta git findmnt realpath diff; do
   command -v "$cmd" >/dev/null 2>&1 || die "缺少命令: $cmd"
 done
 [[ -t 0 && -t 1 ]] || die "快照选择需要交互终端"
@@ -162,9 +162,44 @@ else
   TARGET_KIND=file
 fi
 
+# 扫描目录差异。git diff --no-index 遇到不可读目录会整体失败（如 waydroid 的 root 目录），
+# 曾导致误报"无差异"；改用 diff -rq：跳过不可读项继续，错误单独收集并提示。
+# LC_ALL=C 固定英文输出便于解析；结果缓存供循环内多次选择复用。
 collect_changed_files() {
-  local line status path rel
-  git -c core.quotePath=false diff --no-index --no-renames --name-status -- "$LEFT_REAL" "$RIGHT_REAL" 2>/dev/null || true
+  local err status path
+  if [[ ! -f $TMP_DIR/changed.list ]]; then
+    err=$(mktemp "$TMP_DIR/scanerr.XXXX") || return 0
+    printf '正在扫描目录差异…\n' >&2
+    LC_ALL=C diff -rq --no-dereference -- "$LEFT_REAL" "$RIGHT_REAL" 2>"$err" | awk -v L="$LEFT_REAL" -v R="$RIGHT_REAL" '
+      {
+        i = index($0, " and " R "/")
+        if (i > 0 && substr($0, length($0) - 6) == " differ") {
+          a = substr($0, 1, i - 1)
+          sub(/^(Files|Symbolic links) /, "", a)
+          if (a != "") { print "M\t" a; next }
+        }
+        if (index($0, "Only in ") == 1) {
+          rest = substr($0, 9)
+          ci = index(rest, ": ")
+          dir = substr(rest, 1, ci - 1)
+          name = substr(rest, ci + 2)
+          if (dir == L || index(dir, L "/") == 1) { print "D\t" dir "/" name; next }
+          if (dir == R || index(dir, R "/") == 1) { print "A\t" dir "/" name; next }
+        }
+      }
+    ' | while IFS= read -r line; do
+        status=${line%%$'\t'*}
+        path=${line#*$'\t'}
+        [[ -f $path ]] || continue
+        printf '%s\n' "$line"
+      done > "$TMP_DIR/changed.list"
+    if [[ -s $err ]]; then
+      printf '%s警告:%s 扫描时有 %s 处无法读取（权限受限等），已跳过。\n' \
+        "$H_YELLOW" "$NC" "$(wc -l < "$err")" >&2
+      sed -n '1,3p' "$err" | sed 's/^/  /' >&2
+    fi
+  fi
+  cat "$TMP_DIR/changed.list"
 }
 
 select_changed_file() {
@@ -209,7 +244,7 @@ pick_context() {
 #   精简上下文 → 启动搜索 hunk 方框角 ┐，定位到第一处改动块，n/N 可在改动块间跳转
 view_pair() { # $1=左文件 $2=右文件 $3=左存在 $4=右存在 $5=显示路径
   local lf=$1 rf=$2 lp=$3 rp=$4 dp=$5
-  local ll=$LEFT_LABEL rl=$RIGHT_LABEL diff_tmp first esc
+  local ll=$LEFT_LABEL rl=$RIGHT_LABEL diff_tmp first esc WIDTH
   local -a jump=()
   [[ $lp -eq 1 ]] || ll+='（不存在）'
   [[ $rp -eq 1 ]] || rl+='（不存在）'
@@ -221,6 +256,9 @@ view_pair() { # $1=左文件 $2=右文件 $3=左存在 $4=右存在 $5=显示路
     diff -u --color=auto --label="$ll" --label="$rl" -- "$lf" "$rf" || true
     return 0
   fi
+  # delta 输出走管道时检测不到终端宽度，默认 80 列；显式传入真实宽度占满终端
+  WIDTH=$(tput cols 2>/dev/null) || WIDTH=80
+  [[ $WIDTH =~ ^[0-9]+$ && $WIDTH -gt 40 ]] || WIDTH=80
   CTX=3
   [[ $(pick_context) == full ]] && CTX=999
   diff_tmp="$TMP_DIR/snapdiff.diff"
@@ -240,7 +278,7 @@ view_pair() { # $1=左文件 $2=右文件 $3=左存在 $4=右存在 $5=显示路
   else
     jump=('+/┐')
   fi
-  delta --no-gitconfig --side-by-side --line-numbers --paging=never < "$diff_tmp" \
+  delta --no-gitconfig --side-by-side --line-numbers --width "$WIDTH" --paging=never < "$diff_tmp" \
     | less -R --emouse=vmove,hscroll --wheel-lines=3 --shift=10 "${jump[@]}"
   return ${PIPESTATUS[1]}
 }
